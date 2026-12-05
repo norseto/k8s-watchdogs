@@ -83,7 +83,13 @@ Flags:
   -m, --minPods int        Min pods required. (default 3)
   -n, --namespace string   namespace
   -p, --prefix string      Pod name prefix to delete.
+      --workload stringArray   One target workload in Kind/name form.
 ```
+
+For example, run `watchdogs delete-oldest --namespace production --prefix web --workload Deployment/web`.
+Specify one live Deployment, ReplicaSet, StatefulSet, or DaemonSet. The command counts eligible Ready, Running Pods
+that match the prefix and belong to that workload, then evicts the oldest by Pod start time through the Eviction API.
+Standalone Pods, Jobs, and Pods with unverifiable ownership are excluded. PodDisruptionBudgets can reject eviction.
 
 ### rebalance-pods
 ```
@@ -98,6 +104,8 @@ Flags:
   -n, --namespace string   namespace
       --rate float32       max rebalance rate (default 0.25)
 ```
+
+Rebalancing uses verified members of live ReplicaSets and rechecks the workload and placement before requesting eviction.
 
 ### restart-deploy
 ```

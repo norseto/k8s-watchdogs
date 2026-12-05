@@ -27,12 +27,15 @@ package rebalancer
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/norseto/k8s-watchdogs/pkg/generics"
 	"github.com/norseto/k8s-watchdogs/pkg/kube"
 	"github.com/norseto/k8s-watchdogs/pkg/logger"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	k8s "k8s.io/client-go/kubernetes"
 )
 
@@ -40,9 +43,25 @@ import (
 // It contains a pointer to a replica set object, an array of Nodes,
 // and an array of Pod states.
 type ReplicaState struct {
-	Replicaset *appsv1.ReplicaSet
-	Nodes      []*corev1.Node
-	PodStatus  []*PodStatus
+	Replicaset   *appsv1.ReplicaSet
+	Nodes        []*corev1.Node
+	PodStatus    []*PodStatus
+	Workload     *kube.Workload
+	readyMembers int
+}
+
+// ObservePod records a verified Ready member and adds it as a candidate if it can be safely rebalanced.
+func (s *ReplicaState) ObservePod(pod *corev1.Pod) {
+	if !kube.IsPodReadyForEviction(pod) || !s.Workload.MatchesPod(pod) {
+		return
+	}
+	s.readyMembers++
+	if !kube.CanBeRebalanced(pod) || !slices.ContainsFunc(s.Nodes, func(n *corev1.Node) bool {
+		return n != nil && n.Name == pod.Spec.NodeName
+	}) {
+		return
+	}
+	s.PodStatus = append(s.PodStatus, &PodStatus{Pod: pod})
 }
 
 // PodStatus represents the state of a Pod.
@@ -106,12 +125,14 @@ func mergeNodes(origin, nodes []*corev1.Node, podState []*PodStatus) []*corev1.N
 	nodeMap := toNodeMap(nodes)
 
 	for _, pod := range podState {
-		if pod.Pod == nil {
+		if pod == nil || pod.deleted || pod.Pod == nil {
 			continue
 		}
 		name := pod.Pod.Spec.NodeName
-		if _, ok := originMap[name]; !ok {
-			result = append(result, nodeMap[name])
+		if _, ok := originMap[name]; !ok && nodeMap[name] != nil {
+			occupied := nodeMap[name]
+			result = append(result, occupied)
+			originMap[name] = occupied
 		}
 	}
 	return result
@@ -126,64 +147,136 @@ func toNodeMap(nodes []*corev1.Node) map[string]*corev1.Node {
 }
 
 // NewRebalancer returns a new instance of the Rebalancer.
-// The rate argument sets the maximum fraction of replicas deleted during one run.
+// The rate argument sets the maximum fraction of replicas evicted during one run.
 func NewRebalancer(ctx context.Context, current *ReplicaState, rate float32) *Rebalancer {
 	ret := &Rebalancer{current: current, maxRebalanceRate: rate}
 	ret.filterSchedulables(ctx)
 	return ret
 }
 
-// Rebalance rebalances the pods across the Nodes in the cluster.
-// It returns a boolean indicating if any pods were rebalanced and an error, if any.
-// The rebalancing is done by deleting pods from the Node that has the maximum number of pods
-// until the Pod count on that Node is less than or equal to the average number of pods across all Nodes plus one.
-// The maximum number of pods to be deleted is calculated based on the specified rebalance rate.
-// If the number of Nodes is less than 2, the number of replicas is less than 2,
-// or the current number of replicas is less than the specified replicas,
-// no rebalancing is performed and the function returns false.
+// Rebalance evicts verified Pods from overloaded nodes within the configured rate.
+// The returned bool reports whether any eviction was accepted.
 func (r *Rebalancer) Rebalance(ctx context.Context, client k8s.Interface) (bool, error) {
-	nodeCount := len(r.current.Nodes)
-	sr := r.specReplicas()
-
-	if nodeCount < 2 || sr < 2 || r.currentReplicas() < sr {
+	if r.current == nil || r.current.Workload == nil {
 		return false, nil
 	}
+	evicted := make(map[types.UID]bool)
+	maxEvictions := max(int(float32(r.specReplicas())*r.maxRebalanceRate), 1)
 
-	deleted := 0
-	maxDel := max(int(float32(sr)*r.maxRebalanceRate), 1)
-
-	for range maxDel {
-		node, num := r.getNodeWithMaxPods()
-		if num < 1 {
-			return deleted > 0, nil
+	for range maxEvictions {
+		candidate := r.candidate()
+		if candidate == nil {
+			break
 		}
-
-		ave := float32(sr) / float32(nodeCount)
-		if len(node) <= 0 || float32(num) < ave+1.0 {
-			return deleted > 0, nil
+		fresh, err := r.revalidate(ctx, client, candidate.Pod, evicted)
+		if err != nil {
+			return len(evicted) > 0, err
 		}
-		if err := r.deletePodOnNode(ctx, client, node); err != nil {
-			return deleted > 0, fmt.Errorf("failed to delete Pod: %v", err)
+		if fresh == nil {
+			break
 		}
-		deleted++
+		if err := kube.EvictPod(ctx, client, *fresh); err != nil {
+			return len(evicted) > 0, err
+		}
+		candidate.deleted = true
+		evicted[fresh.UID] = true
 	}
 
-	return deleted > 0, nil
+	return len(evicted) > 0, nil
 }
 
-// deletePodOnNode deletes a Pod on specified Node.
-func (r *Rebalancer) deletePodOnNode(ctx context.Context, client k8s.Interface, node string) error {
-	log := logger.FromContext(ctx)
-	l := len(r.current.PodStatus)
-	for i := range l {
-		s := r.current.PodStatus[i]
-		if s.deleted || s.Pod == nil {
-			continue
+func (r *Rebalancer) candidate() *PodStatus {
+	node, count := r.getNodeWithMaxPods()
+	if !r.canEvictFromNode(node, count) {
+		return nil
+	}
+	for _, status := range r.current.PodStatus {
+		if status != nil && !status.deleted && status.Pod != nil && status.Pod.Spec.NodeName == node {
+			return status
 		}
-		if s.Pod.Spec.NodeName == node {
-			log.V(1).Info("deleting pod on node", "node", node, "pod", s.Pod.Name)
-			s.deleted = true
-			return kube.DeletePod(ctx, client, *s.Pod)
+	}
+	return nil
+}
+
+func (r *Rebalancer) canEvictFromNode(node string, count int) bool {
+	spec := r.specReplicas()
+	nodeCount := len(r.current.Nodes)
+	return nodeCount >= 2 && spec >= 2 && r.currentReplicas() == spec && node != "" &&
+		float32(count) >= float32(spec)/float32(nodeCount)+1
+}
+
+func (r *Rebalancer) revalidate(
+	ctx context.Context, client k8s.Interface, candidate *corev1.Pod, evicted map[types.UID]bool,
+) (*corev1.Pod, error) {
+	original := r.current.Replicaset
+	ns := original.Namespace
+	list, err := client.AppsV1().ReplicaSets(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to revalidate ReplicaSets: %w", err)
+	}
+	var target *appsv1.ReplicaSet
+	siblings := make([]*appsv1.ReplicaSet, 0, len(list.Items))
+	for i := range list.Items {
+		rs := &list.Items[i]
+		if rs.Namespace == ns && rs.Name == original.Name && rs.UID == original.UID {
+			target = rs
+		}
+		siblings = append(siblings, rs)
+	}
+	spec := r.specReplicas()
+	if target == nil || target.Spec.Replicas == nil || *target.Spec.Replicas != spec ||
+		target.Status.Replicas != spec || target.Status.ReadyReplicas < spec {
+		return nil, nil
+	}
+	workload, err := kube.VerifyReplicaSet(ctx, client, target)
+	if err != nil {
+		return nil, fmt.Errorf("failed to revalidate target ReplicaSet: %w", err)
+	}
+	if !r.current.Workload.SameIdentity(workload) || workload.RollingReplicaSet(siblings) {
+		return nil, nil
+	}
+
+	nodes, err := kube.GetAllNodes(ctx, client)
+	if err != nil {
+		return nil, fmt.Errorf("failed to revalidate nodes: %w", err)
+	}
+	pods, err := client.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("failed to revalidate pods: %w", err)
+	}
+	state := &ReplicaState{Replicaset: target, Nodes: nodes, Workload: workload}
+	for i := range pods.Items {
+		state.ObservePod(&pods.Items[i])
+	}
+	if state.readyMembers < int(spec) {
+		return nil, nil
+	}
+	for _, status := range state.PodStatus {
+		status.deleted = evicted[status.Pod.UID]
+	}
+	node := candidate.Spec.NodeName
+	freshCandidate := findCandidate(state, candidate)
+	if freshCandidate == nil {
+		return nil, nil
+	}
+	schedulable := kube.FilterScheduleable(nodes, &freshCandidate.Spec)
+	if !slices.ContainsFunc(schedulable, func(n *corev1.Node) bool { return n.Name != node }) {
+		return nil, nil
+	}
+	state.Nodes = mergeNodes(schedulable, nodes, state.PodStatus)
+	fresh := &Rebalancer{current: state}
+	_, maxCount := fresh.getNodeWithMaxPods()
+	if !fresh.canEvictFromNode(node, maxCount) || fresh.countPodsPerNode()[node] != maxCount {
+		return nil, nil
+	}
+	return freshCandidate, nil
+}
+
+func findCandidate(state *ReplicaState, candidate *corev1.Pod) *corev1.Pod {
+	for _, status := range state.PodStatus {
+		if !status.deleted && status.Pod.Spec.NodeName == candidate.Spec.NodeName &&
+			kube.SamePodSnapshot(candidate, status.Pod) {
+			return status.Pod
 		}
 	}
 	return nil
