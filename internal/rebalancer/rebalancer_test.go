@@ -26,8 +26,6 @@ package rebalancer
 
 import (
 	"context"
-	"errors"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -35,9 +33,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
-	k8stesting "k8s.io/client-go/testing"
 )
 
 func TestSpecReplicas(t *testing.T) {
@@ -220,59 +216,10 @@ func TestFilterSchedulablesEdgeCases(t *testing.T) {
 	})
 }
 
-func TestRebalance(t *testing.T) {
-	replicas := int32(3)
-	ctx := context.Background()
-
-	// Create a test ReplicaState
-	replicaSet := &appsv1.ReplicaSet{
-		Status: appsv1.ReplicaSetStatus{
-			Replicas: replicas,
-		},
-		Spec: appsv1.ReplicaSetSpec{
-			Replicas: &replicas,
-		},
-	}
-	node1, node2, node3 :=
-		node("node-1", capacity("100m", "100Mi")),
-		node("node-2", capacity("200m", "200Mi")),
-		node("node-3", capacity("100m", "100Mi"))
-	pod1, pod2, pod3 :=
-		pod("pod-1", "node-1"),
-		pod("pod-2", "node-2"),
-		pod("pod-3", "node-2")
-
-	replicaState := &ReplicaState{
-		Replicaset: replicaSet,
-		Nodes:      []*corev1.Node{node1, node2, node3},
-		PodStatus: []*PodStatus{
-			{Pod: pod1},
-			{Pod: pod2},
-			{Pod: pod3},
-		},
-	}
-	rebalancer := NewRebalancer(ctx, replicaState, .25)
-
-	// Create a mock kubernetes.Interface
-	mockClient := fake.NewSimpleClientset(replicaSet, node1, node2, node3, pod1, pod2, pod3)
-
-	// Call the Rebalance function
-	_, err := rebalancer.Rebalance(ctx, mockClient)
-
-	// Check for any errors
-	if err != nil {
-		t.Errorf("Rebalance returned an error: %v", err)
-	}
-
-	// Check if the pod on the node with the most pods was deleted.
-	deletedPodNode := ""
-	for _, p := range rebalancer.current.PodStatus {
-		if p.deleted {
-			deletedPodNode = p.Pod.Spec.NodeName
-			break
-		}
-	}
-	assert.Equal(t, "node-2", deletedPodNode, "Pod on node-2 should be deleted")
+func TestMergeNodesCountsOccupiedNodeOnce(t *testing.T) {
+	occupied := node("occupied")
+	states := []*PodStatus{{Pod: pod("one", occupied.Name)}, {Pod: pod("two", occupied.Name)}}
+	assert.Equal(t, []*corev1.Node{occupied}, mergeNodes(nil, []*corev1.Node{occupied}, states))
 }
 
 func TestRebalanceEarlyExitConditions(t *testing.T) {
@@ -327,37 +274,6 @@ func TestRebalanceEarlyExitConditions(t *testing.T) {
 	assert.False(t, acted)
 }
 
-func TestRebalanceHandlesDeleteErrors(t *testing.T) {
-	replicas := int32(4)
-	ctx := context.Background()
-	rs := &appsv1.ReplicaSet{
-		Spec:   appsv1.ReplicaSetSpec{Replicas: &replicas},
-		Status: appsv1.ReplicaSetStatus{Replicas: replicas},
-	}
-	pods := []*PodStatus{
-		{Pod: pod("p1", "n1")},
-		{Pod: pod("p2", "n1")},
-		{Pod: pod("p3", "n1")},
-		{Pod: pod("p4", "n2")},
-	}
-	nodes := []*corev1.Node{node("n1", capacity("100m", "100Mi")), node("n2", capacity("100m", "100Mi"))}
-	reb := NewRebalancer(ctx, &ReplicaState{Replicaset: rs, Nodes: nodes, PodStatus: pods}, .5)
-
-	client := fake.NewSimpleClientset(rs, nodes[0], nodes[1], pods[0].Pod, pods[1].Pod, pods[2].Pod, pods[3].Pod)
-	delErr := errors.New("delete failed")
-	client.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, delErr
-	})
-
-	acted, err := reb.Rebalance(ctx, client)
-	if err == nil || !strings.Contains(err.Error(), "failed to delete Pod") {
-		t.Fatalf("expected wrapped delete error, got %v", err)
-	}
-	if acted {
-		t.Fatalf("expected acted to be false when delete fails")
-	}
-}
-
 func TestRebalanceReturnsWhenNoPodsToDelete(t *testing.T) {
 	replicas := int32(2)
 	ctx := context.Background()
@@ -369,55 +285,6 @@ func TestRebalanceReturnsWhenNoPodsToDelete(t *testing.T) {
 	acted, err := reb.Rebalance(ctx, fake.NewSimpleClientset())
 	assert.NoError(t, err)
 	assert.False(t, acted)
-}
-
-func TestDeletePodOnNodeNoMatch(t *testing.T) {
-	r := &Rebalancer{current: &ReplicaState{PodStatus: []*PodStatus{{Pod: pod("p1", "n1"), deleted: true}}, Nodes: []*corev1.Node{node("n1")}}}
-	err := r.deletePodOnNode(context.Background(), fake.NewSimpleClientset(), "n1")
-	if err != nil {
-		t.Fatalf("expected nil error when nothing deleted, got %v", err)
-	}
-}
-
-func TestDeletePodOnNode(t *testing.T) {
-	// Create a test ReplicaState
-	replicaState := &ReplicaState{
-		PodStatus: []*PodStatus{
-			{Pod: pod("pod-1", "node-1")},
-			{Pod: pod("pod-2", "node-2")},
-		},
-		Nodes: []*corev1.Node{
-			node("node-1"),
-			node("node-2"),
-			node("node-3"),
-		},
-	}
-	rebalancer := &Rebalancer{
-		current: replicaState,
-	}
-
-	// Create a mock kubernetes.Interface
-	client := fake.NewSimpleClientset()
-	ctx := context.Background()
-
-	for _, ps := range replicaState.PodStatus {
-		// Create a mock Pod
-		_, err := client.CoreV1().Pods(ps.Pod.Namespace).Create(ctx, ps.Pod, metav1.CreateOptions{})
-		assert.NoError(t, err)
-	}
-
-	// Call the deletePodOnNode function
-	err := rebalancer.deletePodOnNode(ctx, client, "node-1")
-
-	// Check for any errors
-	if err != nil {
-		t.Errorf("deletePodOnNode returned an error: %v", err)
-	}
-
-	// Check if the Pod was marked as deleted
-	if !rebalancer.current.PodStatus[0].deleted {
-		t.Errorf("PodStatus[0] was not marked as deleted")
-	}
 }
 
 func TestGetNodeWithMaxPods(t *testing.T) {

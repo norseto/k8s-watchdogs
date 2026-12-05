@@ -26,16 +26,25 @@ package kube
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	testclient "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
+	fakerest "k8s.io/client-go/rest/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -123,6 +132,99 @@ func TestDeletePodError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "failed to delete Pod") {
 		t.Fatalf("expected wrapped delete error, got %v", err)
+	}
+}
+
+func TestEvictPod(t *testing.T) {
+	pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "workloads", Name: "target-pod", UID: "pod-uid", ResourceVersion: "123",
+	}}
+	wantEviction := policyv1.Eviction{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "policy/v1", Kind: "Eviction"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: pod.Namespace, Name: pod.Name},
+		DeleteOptions: &metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion},
+		},
+	}
+	tests := []struct {
+		name      string
+		rejection *apierrors.StatusError
+	}{
+		{name: "accepted"},
+		{name: "PDB rejection", rejection: apierrors.NewTooManyRequests("disruption budget would be violated", 1)},
+		{
+			name:      "conflict",
+			rejection: apierrors.NewConflict(corev1.Resource("pods"), pod.Name, fmt.Errorf("precondition failed")),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			requests := 0
+			httpClient := fakerest.CreateHTTPClient(func(request *http.Request) (*http.Response, error) {
+				requests++
+				assert.Equal(t, http.MethodPost, request.Method)
+				assert.Equal(t, "/api/v1/namespaces/workloads/pods/target-pod/eviction", request.URL.Path)
+				var eviction policyv1.Eviction
+				assert.NoError(t, json.NewDecoder(request.Body).Decode(&eviction))
+				assert.Equal(t, wantEviction, eviction)
+
+				response := httptest.NewRecorder()
+				status := metav1.Status{Status: metav1.StatusSuccess, Code: http.StatusOK}
+				if requests == 1 && test.rejection != nil {
+					status = test.rejection.ErrStatus
+					if status.Reason == metav1.StatusReasonTooManyRequests {
+						response.Header().Set("Retry-After", "1")
+					}
+				}
+				status.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}
+				response.Header().Set("Content-Type", "application/json")
+				response.WriteHeader(int(status.Code))
+				if err := json.NewEncoder(response).Encode(status); err != nil {
+					return nil, err
+				}
+				return response.Result(), nil
+			})
+			client, err := kubernetes.NewForConfigAndClient(&rest.Config{Host: "https://kubernetes.example"}, httpClient)
+			require.NoError(t, err)
+
+			err = EvictPod(t.Context(), client, pod)
+
+			assert.Equal(t, 1, requests)
+			if test.rejection == nil {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, `failed to evict Pod "workloads/target-pod"`)
+			var apiErr *apierrors.StatusError
+			require.ErrorAs(t, err, &apiErr)
+			assert.Equal(t, test.rejection.ErrStatus.Reason, apiErr.ErrStatus.Reason)
+		})
+	}
+}
+
+func TestEvictPodRejectsIncompleteIdentity(t *testing.T) {
+	tests := []struct {
+		name     string
+		identity metav1.ObjectMeta
+	}{
+		{"namespace", metav1.ObjectMeta{Name: "target-pod", UID: "pod-uid", ResourceVersion: "123"}},
+		{"name", metav1.ObjectMeta{Namespace: "workloads", UID: "pod-uid", ResourceVersion: "123"}},
+		{"UID", metav1.ObjectMeta{Namespace: "workloads", Name: "target-pod", ResourceVersion: "123"}},
+		{"resourceVersion", metav1.ObjectMeta{Namespace: "workloads", Name: "target-pod", UID: "pod-uid"}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			httpClient := fakerest.CreateHTTPClient(func(request *http.Request) (*http.Response, error) {
+				t.Errorf("unexpected API request: %s %s", request.Method, request.URL.Path)
+				return nil, fmt.Errorf("unexpected API request")
+			})
+			client, err := kubernetes.NewForConfigAndClient(&rest.Config{Host: "https://kubernetes.example"}, httpClient)
+			require.NoError(t, err)
+
+			err = EvictPod(t.Context(), client, corev1.Pod{ObjectMeta: test.identity})
+
+			assert.ErrorContains(t, err, "namespace, name, UID and resourceVersion are required")
+		})
 	}
 }
 

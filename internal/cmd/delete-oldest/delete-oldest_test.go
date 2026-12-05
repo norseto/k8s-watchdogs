@@ -27,55 +27,268 @@ package deleteoldest
 import (
 	"bytes"
 	"context"
-	"errors"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/norseto/k8s-watchdogs/internal/pkg/validation"
 	"github.com/norseto/k8s-watchdogs/pkg/kube/client"
 	"github.com/norseto/k8s-watchdogs/pkg/logger"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/kubernetes/fake"
-	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+	fakerest "k8s.io/client-go/rest/fake"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
-func TestDeleteOldestPods(t *testing.T) {
-	ctx := context.Background()
-	now := metav1.Now()
-	client := fake.NewSimpleClientset(&corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-pod-1", Namespace: "test-ns"},
-		Status: corev1.PodStatus{
-			StartTime: &metav1.Time{Time: now.Add(-10)},
-			Conditions: []corev1.PodCondition{
-				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
-			},
-			Phase: corev1.PodRunning,
-		},
-	}, &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-pod-2", Namespace: "test-ns"},
-		Status: corev1.PodStatus{
-			StartTime: &metav1.Time{Time: now.Add(-20)},
-			Conditions: []corev1.PodCondition{
-				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
-			},
-			Phase: corev1.PodRunning,
-		},
-	})
-	err := deleteOldestPods(ctx, client, "test-ns", "test", 3)
-	if err == nil {
-		t.Errorf("Expected error, but got nil")
+const testDeploymentKind = "Deployment"
+
+func TestNewCommandRejectsWorkloadBinding(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		flags []string
+		want  string
+	}{
+		{"missing", nil, "exactly one"},
+		{"duplicate", []string{"--workload=Deployment/web", "--workload=Deployment/web"}, "exactly one"},
+		{"unsupported", []string{"--workload=Job/web"}, "unsupported workload"},
+		{"empty name", []string{"--workload=Deployment/"}, "expected Kind/name"},
+		{"multiple names", []string{"--workload=Deployment/web,Deployment/other"}, "expected Kind/name"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cmd := NewCommand()
+			cmd.SetArgs(append([]string{"--prefix", "web"}, test.flags...))
+			require.ErrorContains(t, cmd.Execute(), test.want)
+		})
 	}
-	err = deleteOldestPods(ctx, client, "test-ns", "test-pods", 2)
-	if err == nil {
-		t.Errorf("Expected error, but got nil")
+}
+
+func TestDeleteOldestEviction(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		kind   string
+		change func(*oldestAPI)
+		want   string
+	}{
+		{name: testDeploymentKind, kind: testDeploymentKind},
+		{name: "ReplicaSet", kind: "ReplicaSet"},
+		{name: "ReplicaSet with Deployment", kind: "ReplicaSet", change: func(api *oldestAPI) { api.rsHasParent = true }},
+		{
+			name: "explicit ReplicaSet labels disagree with Deployment", kind: "ReplicaSet",
+			change: func(api *oldestAPI) { api.rsHasParent, api.badRSLabels = true, true }, want: "controlling Deployment",
+		},
+		{name: "StatefulSet", kind: "StatefulSet"},
+		{name: "DaemonSet", kind: "DaemonSet"},
+		{name: "equal start times", kind: "ReplicaSet", change: func(api *oldestAPI) { api.tie = true }},
+		{name: "minimum excludes foreign pods", kind: testDeploymentKind, change: func(api *oldestAPI) { api.min = 3 }, want: "found only 2"},
+		{name: "minimum changed", kind: "ReplicaSet", change: func(api *oldestAPI) { api.dropMember = true }, want: "revalidate"},
+		{name: "pod changed", kind: "ReplicaSet", change: func(api *oldestAPI) { api.changeVersion = true }, want: "oldest pod changed"},
+		{name: "workload changed", kind: "StatefulSet", change: func(api *oldestAPI) { api.changeWorkload = true }, want: "workload StatefulSet/web changed"},
+		{name: "ReplicaSet lookup forbidden", kind: testDeploymentKind, change: func(api *oldestAPI) { api.forbidRS = true }, want: "unable to resolve"},
+		{name: "ReplicaSet labels disagree", kind: testDeploymentKind, change: func(api *oldestAPI) { api.badRSLabels = true }, want: "found only 0"},
+		{name: "PDB", kind: testDeploymentKind, change: func(api *oldestAPI) { api.reject = true }, want: "budget rejection"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			api := &oldestAPI{t: t, kind: test.kind, min: 2}
+			if test.change != nil {
+				test.change(api)
+			}
+			clnt, err := kubernetes.NewForConfigAndClient(
+				&rest.Config{Host: "https://kubernetes.example"}, fakerest.CreateHTTPClient(api.request),
+			)
+			require.NoError(t, err)
+			err = deleteOldestPods(t.Context(), clnt, "apps", "web", api.min, test.kind, "web")
+			if test.want != "" {
+				require.ErrorContains(t, err, test.want)
+			} else {
+				require.NoError(t, err)
+			}
+			if test.want == "" || api.reject {
+				assert.Equal(t, 1, api.evictions)
+			} else {
+				assert.Zero(t, api.evictions)
+			}
+		})
 	}
-	err = deleteOldestPods(ctx, client, "test-ns", "test-pod", 1)
-	if err != nil {
-		t.Errorf("Expected nil, but got %v", err)
+}
+
+type oldestAPI struct {
+	t              *testing.T
+	kind           string
+	min            int
+	podLists       int
+	workloadReads  int
+	evictions      int
+	tie            bool
+	dropMember     bool
+	changeVersion  bool
+	changeWorkload bool
+	forbidRS       bool
+	badRSLabels    bool
+	rsHasParent    bool
+	reject         bool
+}
+
+func (api *oldestAPI) request(request *http.Request) (*http.Response, error) {
+	const apps = "/apis/apps/v1/namespaces/apps/"
+	const pods = "/api/v1/namespaces/apps/pods"
+	path := request.URL.Path
+	var response any
+	code := http.StatusOK
+	switch {
+	case request.Method == http.MethodPost:
+		api.evictions++
+		assert.Equal(api.t, pods+"/web-a/eviction", path)
+		var ev policyv1.Eviction
+		require.NoError(api.t, json.NewDecoder(request.Body).Decode(&ev))
+		assert.Equal(api.t, "web-a", ev.Name)
+		require.NotNil(api.t, ev.DeleteOptions)
+		require.NotNil(api.t, ev.DeleteOptions.Preconditions)
+		assert.EqualValues(api.t, "web-a-uid", *ev.DeleteOptions.Preconditions.UID)
+		assert.Equal(api.t, "100", *ev.DeleteOptions.Preconditions.ResourceVersion)
+		response = oldestStatus(metav1.StatusSuccess, "", "", code)
+		if api.reject {
+			code = http.StatusTooManyRequests
+			response = oldestStatus(metav1.StatusFailure, metav1.StatusReasonTooManyRequests, "budget rejection", code)
+		}
+	case request.Method != http.MethodGet:
+		api.t.Fatalf("unexpected request %s %s", request.Method, path)
+	case path == pods:
+		response = api.listPods()
+	case path == apps+"replicasets/web-rs":
+		response = api.replicaSet()
+	case path == apps+"deployments/parent" && api.rsHasParent:
+		response = appsv1.Deployment{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: testDeploymentKind},
+			ObjectMeta: metav1.ObjectMeta{Name: "parent", Namespace: "apps", UID: "parent-uid"},
+			Spec: appsv1.DeploymentSpec{
+				Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+			},
+		}
+	case path == apps+"replicasets/unverified":
+		code = http.StatusNotFound
+		response = oldestStatus(metav1.StatusFailure, metav1.StatusReasonNotFound, "missing", code)
+		if api.forbidRS {
+			code = http.StatusForbidden
+			response = oldestStatus(metav1.StatusFailure, metav1.StatusReasonForbidden, "unable to resolve ReplicaSet", code)
+		}
+	case path == apps+strings.ToLower(api.kind)+"s/web":
+		response = api.workload()
+	default:
+		api.t.Fatalf("unexpected request %s %s", request.Method, path)
+	}
+	recorder := httptest.NewRecorder()
+	recorder.Header().Set("Content-Type", "application/json")
+	recorder.WriteHeader(code)
+	if err := json.NewEncoder(recorder).Encode(response); err != nil {
+		return nil, err
+	}
+	return recorder.Result(), nil
+}
+
+func oldestStatus(status string, reason metav1.StatusReason, message string, code int) metav1.Status {
+	return metav1.Status{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: status, Reason: reason, Message: message,
+		Code: int32(code),
+	}
+}
+
+func (api *oldestAPI) workload() any {
+	api.workloadReads++
+	meta := metav1.ObjectMeta{Name: "web", Namespace: "apps", UID: "target-uid"}
+	if api.changeWorkload && api.workloadReads > 1 {
+		meta.UID = "new-target-uid"
+	}
+	typ := metav1.TypeMeta{APIVersion: "apps/v1", Kind: api.kind}
+	sel := &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}
+	switch api.kind {
+	case testDeploymentKind:
+		return appsv1.Deployment{TypeMeta: typ, ObjectMeta: meta, Spec: appsv1.DeploymentSpec{Selector: sel}}
+	case "ReplicaSet":
+		if api.rsHasParent {
+			meta.OwnerReferences = []metav1.OwnerReference{oldestOwner(testDeploymentKind, "parent", "parent-uid")}
+			meta.Labels = map[string]string{"app": "web"}
+			if api.badRSLabels {
+				meta.Labels["app"] = "other"
+			}
+		}
+		return appsv1.ReplicaSet{TypeMeta: typ, ObjectMeta: meta, Spec: appsv1.ReplicaSetSpec{Selector: sel}}
+	case "StatefulSet":
+		return appsv1.StatefulSet{TypeMeta: typ, ObjectMeta: meta, Spec: appsv1.StatefulSetSpec{Selector: sel}}
+	default:
+		return appsv1.DaemonSet{TypeMeta: typ, ObjectMeta: meta, Spec: appsv1.DaemonSetSpec{Selector: sel}}
+	}
+}
+
+func (api *oldestAPI) replicaSet() appsv1.ReplicaSet {
+	meta := metav1.ObjectMeta{
+		Name: "web-rs", Namespace: "apps", UID: "rs-uid", Labels: map[string]string{"app": "web"},
+		OwnerReferences: []metav1.OwnerReference{oldestOwner(testDeploymentKind, "web", "target-uid")},
+	}
+	if api.badRSLabels {
+		meta.Labels = map[string]string{"app": "other"}
+	}
+	return appsv1.ReplicaSet{
+		TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "ReplicaSet"}, ObjectMeta: meta,
+		Spec: appsv1.ReplicaSetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"rs": "web"}}},
+	}
+}
+
+func (api *oldestAPI) listPods() corev1.PodList {
+	api.podLists++
+	owner := oldestOwner(api.kind, "web", "target-uid")
+	if api.kind == testDeploymentKind {
+		owner = oldestOwner("ReplicaSet", "web-rs", "rs-uid")
+	}
+	start := time.Unix(100, 0)
+	a, b := oldestPod("web-a", owner, start), oldestPod("web-b", owner, start.Add(time.Minute))
+	if api.tie {
+		b.Status.StartTime = a.Status.StartTime
+	}
+	if api.changeVersion && api.podLists > 1 {
+		a.ResourceVersion = "101"
+	}
+	if api.dropMember && api.podLists > 1 {
+		b.Status.StartTime = nil
+	}
+	missingStart := oldestPod("web-no-start", owner, start)
+	missingStart.Status.StartTime = nil
+	deleted := oldestPod("web-deleting", owner, start.Add(-time.Minute))
+	deleted.DeletionTimestamp = &metav1.Time{Time: start}
+	foreign := oldestPod("web-unverified", oldestOwner("ReplicaSet", "unverified", "foreign"), start.Add(-time.Minute))
+	items := []corev1.Pod{b, foreign, a, missingStart, deleted}
+	if api.podLists > 1 {
+		items[0], items[2] = items[2], items[0]
+	}
+	return corev1.PodList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}, Items: items}
+}
+
+func oldestOwner(kind, name string, uid types.UID) metav1.OwnerReference {
+	controller := true
+	return metav1.OwnerReference{APIVersion: "apps/v1", Kind: kind, Name: name, UID: uid, Controller: &controller}
+}
+
+func oldestPod(name string, owner metav1.OwnerReference, start time.Time) corev1.Pod {
+	return corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: "apps", UID: types.UID(name + "-uid"), ResourceVersion: "100",
+			OwnerReferences: []metav1.OwnerReference{owner}, Labels: map[string]string{"app": "web", "rs": "web"},
+			CreationTimestamp: metav1.NewTime(time.Unix(400-start.Unix(), 0)),
+		},
+		Status: corev1.PodStatus{
+			StartTime: &metav1.Time{Time: start}, Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
 	}
 }
 
@@ -117,7 +330,7 @@ func TestNewCommandClientError(t *testing.T) {
 	ctx := logger.WithContext(context.Background(), zap.New())
 	ctx = client.WithContext(ctx, &client.Options{})
 	cmd.SetContext(ctx)
-	cmd.SetArgs([]string{"--prefix", "ok", "--minPods", "1"})
+	cmd.SetArgs([]string{"--prefix", "ok", "--minPods", "1", "--workload", "ReplicaSet/target"})
 
 	err := cmd.Execute()
 	if err == nil {
@@ -125,157 +338,6 @@ func TestNewCommandClientError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "failed to create client") {
 		t.Fatalf("expected client failure message, got %v", err)
-	}
-}
-
-func TestDeleteOldestPods_ValidationError(t *testing.T) {
-	ctx := context.Background()
-	client := fake.NewSimpleClientset()
-	namespace := "Invalid_Namespace"
-
-	err := deleteOldestPods(ctx, client, namespace, "test", 1)
-	if err == nil {
-		t.Fatalf("expected error, but got nil")
-	}
-
-	unwrapped := errors.Unwrap(err)
-	if unwrapped == nil {
-		t.Fatalf("expected wrapped validation error, but got nil")
-	}
-
-	expected := validation.ValidateNamespace(namespace)
-	if unwrapped.Error() != expected.Error() {
-		t.Fatalf("expected validation error %q, got %q", expected.Error(), unwrapped.Error())
-	}
-}
-
-func TestDeleteOldestPods_ListPodsError(t *testing.T) {
-	ctx := context.Background()
-	client := fake.NewSimpleClientset()
-	listErr := errors.New("list pods failed")
-	client.PrependReactor("list", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, listErr
-	})
-
-	err := deleteOldestPods(ctx, client, "valid-ns", "test", 1)
-	if err == nil {
-		t.Fatalf("expected error, but got nil")
-	}
-
-	if !errors.Is(err, listErr) {
-		t.Fatalf("expected error to wrap list error, but got %v", err)
-	}
-}
-
-func TestDeleteOldestPods_InvalidPickedPod(t *testing.T) {
-	ctx := context.Background()
-	client := fake.NewSimpleClientset(&corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "other-pod", Namespace: "valid-ns"},
-	})
-
-	err := deleteOldestPods(ctx, client, "valid-ns", "match", 0)
-	if err == nil {
-		t.Fatalf("expected error, but got nil")
-	}
-
-	if err.Error() != "invalid pod selected for deletion" {
-		t.Fatalf("expected invalid pod selection error, but got %v", err)
-	}
-}
-
-func TestDeleteOldestPods_DeletePodError(t *testing.T) {
-	ctx := context.Background()
-	now := metav1.Now()
-	deleteErr := errors.New("delete pod failed")
-	client := fake.NewSimpleClientset(&corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-pod-1", Namespace: "valid-ns"},
-		Status: corev1.PodStatus{
-			StartTime:  &metav1.Time{Time: now.Add(-10)},
-			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
-			Phase:      corev1.PodRunning,
-		},
-	}, &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-pod-2", Namespace: "valid-ns"},
-		Status: corev1.PodStatus{
-			StartTime:  &metav1.Time{Time: now.Add(-20)},
-			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
-			Phase:      corev1.PodRunning,
-		},
-	})
-	client.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, deleteErr
-	})
-
-	err := deleteOldestPods(ctx, client, "valid-ns", "test-pod", 1)
-	if err == nil {
-		t.Fatalf("expected error, but got nil")
-	}
-
-	if !errors.Is(err, deleteErr) {
-		t.Fatalf("expected error to wrap delete error, but got %v", err)
-	}
-
-	wrapped := errors.Unwrap(err)
-	if wrapped == nil || !strings.Contains(wrapped.Error(), "failed to delete Pod") {
-		t.Fatalf("expected wrapped error to include delete failure message, but got %v", wrapped)
-	}
-}
-
-func TestPickOldest(t *testing.T) {
-	now := metav1.Now()
-	pods := []corev1.Pod{
-		{
-			ObjectMeta: metav1.ObjectMeta{Name: "test-pod-1"},
-			Status: corev1.PodStatus{
-				StartTime: &metav1.Time{Time: now.Add(-10)},
-				Conditions: []corev1.PodCondition{
-					{Type: corev1.PodReady, Status: corev1.ConditionTrue},
-				},
-				Phase: corev1.PodRunning,
-			},
-		},
-		{
-			ObjectMeta: metav1.ObjectMeta{Name: "test-pod-2"},
-			Status: corev1.PodStatus{
-				StartTime: &metav1.Time{Time: now.Add(-20)},
-				Conditions: []corev1.PodCondition{
-					{Type: corev1.PodReady, Status: corev1.ConditionTrue},
-				},
-				Phase: corev1.PodRunning,
-			},
-		},
-		{
-			ObjectMeta: metav1.ObjectMeta{Name: "test-pod-3"},
-			Status: corev1.PodStatus{
-				StartTime: &metav1.Time{Time: now.Add(-30)},
-				Conditions: []corev1.PodCondition{
-					{Type: corev1.PodReady, Status: corev1.ConditionFalse},
-				},
-				Phase: corev1.PodRunning,
-			},
-		},
-		{
-			ObjectMeta: metav1.ObjectMeta{Name: "test-pod-4"},
-			Status: corev1.PodStatus{
-				StartTime: &metav1.Time{Time: now.Add(-40)},
-				Conditions: []corev1.PodCondition{
-					{Type: corev1.PodReady, Status: corev1.ConditionTrue},
-				},
-				Phase: corev1.PodPending,
-			},
-		},
-	}
-	pod, err := pickOldest("test-pod-", 2, pods)
-	if err != nil {
-		t.Errorf("unexpected error: %v", err)
-	}
-	if pod.Name != "test-pod-2" {
-		t.Errorf("expected test-pod-2, but got %s", pod.Name)
-	}
-
-	_, err = pickOldest("test-pod-", 3, pods)
-	if err == nil {
-		t.Errorf("expected error, but got nil")
 	}
 }
 
@@ -302,7 +364,7 @@ func TestNewCommand_ClientCreationError(t *testing.T) {
 
 	ctx := client.WithContext(context.Background(), &client.Options{})
 	cmd.SetContext(ctx)
-	cmd.SetArgs([]string{"--namespace", "valid-ns", "--prefix", "test", "--minPods", "1"})
+	cmd.SetArgs([]string{"--namespace", "valid-ns", "--prefix", "test", "--minPods", "1", "--workload", "ReplicaSet/target"})
 
 	err := cmd.Execute()
 	if err == nil {

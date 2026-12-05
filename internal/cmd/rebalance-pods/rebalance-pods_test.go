@@ -25,9 +25,13 @@ SOFTWARE.
 package rebalancepods
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -37,14 +41,18 @@ import (
 	"github.com/norseto/k8s-watchdogs/pkg/kube/client"
 	"github.com/norseto/k8s-watchdogs/pkg/logger"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
+	fakerest "k8s.io/client-go/rest/fake"
 	ktesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
@@ -66,6 +74,9 @@ func readyPod(name, node string, owner metav1.OwnerReference) *corev1.Pod {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            name,
 			Namespace:       "default",
+			UID:             types.UID(name + "-uid"),
+			ResourceVersion: "100",
+			Labels:          map[string]string{"workload": owner.Name, "app": "web"},
 			OwnerReferences: []metav1.OwnerReference{owner},
 		},
 		Spec: corev1.PodSpec{NodeName: node},
@@ -77,6 +88,220 @@ func readyPod(name, node string, owner metav1.OwnerReference) *corev1.Pod {
 			}},
 		},
 	}
+}
+
+func rebalanceOwner(kind, name string, uid types.UID) metav1.OwnerReference {
+	controller := true
+	return metav1.OwnerReference{APIVersion: "apps/v1", Kind: kind, Name: name, UID: uid, Controller: &controller}
+}
+
+func rebalanceReplicaSet(name string, count int32) *appsv1.ReplicaSet {
+	return &appsv1.ReplicaSet{
+		TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "ReplicaSet"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: "default", UID: types.UID(name + "-uid"), Labels: map[string]string{"app": "web"},
+		},
+		Spec: appsv1.ReplicaSetSpec{
+			Replicas: &count, Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"workload": name}},
+		},
+		Status: appsv1.ReplicaSetStatus{Replicas: count, ReadyReplicas: count},
+	}
+}
+
+func TestRebalanceEvictionRequests(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		rate     float32
+		change   func(*rebalanceAPI)
+		want     []string
+		reported int
+	}{
+		{name: "rate one", rate: .25, want: []string{"web-0"}, reported: 1},
+		{name: "rate three", rate: .5, want: []string{"web-0", "web-1", "web-2"}, reported: 1},
+		{name: "PDB rejection", rate: .5, change: func(api *rebalanceAPI) { api.rejectAt = 1 }, want: []string{"web-0"}},
+		{name: "success then PDB rejection", rate: .5, change: func(api *rebalanceAPI) {
+			api.rejectAt = 2
+		}, want: []string{"web-0", "web-1"}, reported: 1},
+		{name: "continue with another target", rate: .25, change: func(api *rebalanceAPI) {
+			api.rejectAt, api.secondTarget = 1, true
+		}, want: []string{"web-0", "other-0"}, reported: 1},
+		{name: "replica count changed", rate: .5, change: func(api *rebalanceAPI) { api.changeDesired = true }},
+		{name: "ready status count dropped", rate: .5, change: func(api *rebalanceAPI) { api.fewerReady = true }},
+		{name: "candidate replaced", rate: .5, change: func(api *rebalanceAPI) { api.changeUID = true }},
+		{name: "candidate resourceVersion changed", rate: .5, change: func(api *rebalanceAPI) { api.changeVersion = true }},
+		{name: "candidate node changed", rate: .5, change: func(api *rebalanceAPI) { api.changeNode = true }},
+		{name: "verified Ready member lost", rate: .5, change: func(api *rebalanceAPI) { api.loseMember = true }},
+		{name: "rolling update began", rate: .5, change: func(api *rebalanceAPI) { api.rolling = true }},
+		{name: "ReplicaSet labels disagree", rate: .5, change: func(api *rebalanceAPI) { api.badRSLabels = true }},
+		{name: "one cordoned node remains", rate: .5, change: func(api *rebalanceAPI) { api.cordon = true }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			api := &rebalanceAPI{t: t}
+			if test.change != nil {
+				test.change(api)
+			}
+			client, err := kubernetes.NewForConfigAndClient(
+				&rest.Config{Host: "https://kubernetes.example"}, fakerest.CreateHTTPClient(api.request),
+			)
+			require.NoError(t, err)
+			var logs bytes.Buffer
+			ctx := logger.WithContext(t.Context(), zap.New(zap.WriteTo(&logs)))
+			require.NoError(t, rebalancePods(ctx, client, "default", test.rate))
+			assert.Equal(t, test.want, api.evicted)
+			if len(test.want) != 0 {
+				assert.Equal(t, test.reported, reportedRebalances(t, logs.Bytes()))
+			}
+		})
+	}
+}
+
+func reportedRebalances(t *testing.T, logs []byte) int {
+	t.Helper()
+	for _, line := range bytes.Split(bytes.TrimSpace(logs), []byte("\n")) {
+		var entry struct {
+			Message string `json:"msg"`
+			Count   int    `json:"count"`
+		}
+		require.NoError(t, json.Unmarshal(line, &entry))
+		if entry.Message == "Rebalanced replicasets" {
+			return entry.Count
+		}
+	}
+	t.Fatal("rebalance report is missing")
+	return 0
+}
+
+type rebalanceAPI struct {
+	t             *testing.T
+	rsLists       int
+	nodeLists     int
+	podLists      int
+	evicted       []string
+	rejectAt      int
+	secondTarget  bool
+	changeDesired bool
+	fewerReady    bool
+	changeUID     bool
+	changeVersion bool
+	changeNode    bool
+	loseMember    bool
+	rolling       bool
+	badRSLabels   bool
+	cordon        bool
+}
+
+func (api *rebalanceAPI) request(request *http.Request) (*http.Response, error) {
+	const apps = "/apis/apps/v1/namespaces/default/"
+	const pods = "/api/v1/namespaces/default/pods"
+	var response any
+	code := http.StatusOK
+	switch {
+	case request.Method == http.MethodPost:
+		var ev policyv1.Eviction
+		require.NoError(api.t, json.NewDecoder(request.Body).Decode(&ev))
+		assert.Equal(api.t, pods+"/"+ev.Name+"/eviction", request.URL.Path)
+		assert.Equal(api.t, "default", ev.Namespace)
+		require.NotNil(api.t, ev.DeleteOptions)
+		require.NotNil(api.t, ev.DeleteOptions.Preconditions)
+		require.NotNil(api.t, ev.DeleteOptions.Preconditions.UID)
+		require.NotNil(api.t, ev.DeleteOptions.Preconditions.ResourceVersion)
+		assert.EqualValues(api.t, ev.Name+"-uid", *ev.DeleteOptions.Preconditions.UID)
+		assert.Equal(api.t, "100", *ev.DeleteOptions.Preconditions.ResourceVersion)
+		api.evicted = append(api.evicted, ev.Name)
+		status := metav1.Status{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"}, Status: metav1.StatusSuccess}
+		if len(api.evicted) == api.rejectAt {
+			code, status.Status, status.Reason = http.StatusTooManyRequests, metav1.StatusFailure, metav1.StatusReasonTooManyRequests
+			status.Message = "budget rejection"
+		}
+		response = status
+	case request.Method != http.MethodGet:
+		api.t.Fatalf("unexpected request %s %s", request.Method, request.URL.Path)
+	case request.URL.Path == "/api/v1/nodes":
+		api.nodeLists++
+		n1, n2 := schedulableNode("node1"), schedulableNode("node2")
+		items := []corev1.Node{*n1, *n2}
+		if api.cordon && api.nodeLists > 1 {
+			n1.Spec.Unschedulable = true
+			items = []corev1.Node{*n1}
+		}
+		response = &corev1.NodeList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "NodeList"}, Items: items}
+	case request.URL.Path == apps+"replicasets":
+		response = api.replicaSets()
+	case request.URL.Path == apps+"deployments/web":
+		response = appsv1.Deployment{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
+			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: "deploy-uid"},
+			Spec:       appsv1.DeploymentSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}},
+		}
+	case request.URL.Path == pods:
+		response = api.pods()
+	default:
+		api.t.Fatalf("unexpected request %s %s", request.Method, request.URL.Path)
+	}
+	recorder := httptest.NewRecorder()
+	recorder.Header().Set("Content-Type", "application/json")
+	recorder.WriteHeader(code)
+	if err := json.NewEncoder(recorder).Encode(response); err != nil {
+		return nil, err
+	}
+	return recorder.Result(), nil
+}
+
+func (api *rebalanceAPI) replicaSets() *appsv1.ReplicaSetList {
+	api.rsLists++
+	rs := rebalanceReplicaSet("web-rs", 6)
+	owner := rebalanceOwner("Deployment", "web", "deploy-uid")
+	rs.OwnerReferences = []metav1.OwnerReference{owner}
+	if api.badRSLabels {
+		rs.Labels = map[string]string{"app": "other"}
+	}
+	if api.rsLists > 1 && api.changeDesired {
+		*rs.Spec.Replicas = 5
+		rs.Status.Replicas, rs.Status.ReadyReplicas = 5, 5
+	}
+	if api.rsLists > 1 && api.fewerReady {
+		rs.Status.ReadyReplicas = 5
+	}
+	items := []appsv1.ReplicaSet{*rs}
+	if api.rsLists > 1 && api.rolling {
+		sibling := rebalanceReplicaSet("web-new-rs", 1)
+		sibling.OwnerReferences = []metav1.OwnerReference{owner}
+		items = append(items, *sibling)
+	}
+	if api.secondTarget {
+		items = append(items, *rebalanceReplicaSet("other-rs", 6))
+	}
+	return &appsv1.ReplicaSetList{TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "ReplicaSetList"}, Items: items}
+}
+
+func (api *rebalanceAPI) pods() *corev1.PodList {
+	api.podLists++
+	items := make([]corev1.Pod, 0, 6)
+	for i := range 6 {
+		pod := readyPod(fmt.Sprintf("web-%d", i), "node1", rebalanceOwner("ReplicaSet", "web-rs", "web-rs-uid"))
+		if api.podLists > 1 && i == 0 {
+			if api.changeUID {
+				pod.UID = "new-uid"
+			}
+			if api.changeVersion {
+				pod.ResourceVersion = "101"
+			}
+			if api.changeNode {
+				pod.Spec.NodeName = "node2"
+			}
+			if api.loseMember {
+				pod.OwnerReferences[0].Controller = nil
+			}
+		}
+		items = append(items, *pod)
+	}
+	if api.secondTarget {
+		for i := range 6 {
+			pod := readyPod(fmt.Sprintf("other-%d", i), "node1", rebalanceOwner("ReplicaSet", "other-rs", "other-rs-uid"))
+			items = append(items, *pod)
+		}
+	}
+	return &corev1.PodList{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"}, Items: items}
 }
 
 type fakeRebalancer struct {
@@ -425,85 +650,6 @@ func TestRebalancePods_NoNeedToRebalance(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestRebalancePods_PerformsRebalance(t *testing.T) {
-	ctx := context.Background()
-	replicas := int32(4)
-	rs := &appsv1.ReplicaSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "heavy-rs",
-			Namespace: "default",
-			UID:       "heavy",
-		},
-		Spec:   appsv1.ReplicaSetSpec{Replicas: &replicas},
-		Status: appsv1.ReplicaSetStatus{Replicas: 4},
-	}
-	owner := metav1.OwnerReference{Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID}
-	node1 := schedulableNode("node1")
-	node2 := schedulableNode("node2")
-	pods := []*corev1.Pod{
-		readyPod("pod1", node1.Name, owner),
-		readyPod("pod2", node1.Name, owner),
-		readyPod("pod3", node1.Name, owner),
-		readyPod("pod4", node2.Name, owner),
-	}
-	objects := []runtime.Object{rs, node1, node2}
-	for _, p := range pods {
-		objects = append(objects, p)
-	}
-	client := fake.NewSimpleClientset(objects...)
-
-	err := rebalancePods(ctx, client, "default", .5)
-	if err != nil {
-		t.Fatalf("expected successful rebalance, got %v", err)
-	}
-
-	deleteCount := 0
-	for _, action := range client.Actions() {
-		if action.Matches("delete", "pods") {
-			deleteCount++
-		}
-	}
-	if deleteCount == 0 {
-		t.Fatalf("expected at least one pod deletion action")
-	}
-}
-
-func TestRebalancePods_HandlesRebalanceError(t *testing.T) {
-	ctx := context.Background()
-	replicas := int32(4)
-	rs := &appsv1.ReplicaSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "error-rs",
-			Namespace: "default",
-			UID:       "error",
-		},
-		Spec:   appsv1.ReplicaSetSpec{Replicas: &replicas},
-		Status: appsv1.ReplicaSetStatus{Replicas: 4},
-	}
-	owner := metav1.OwnerReference{Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID}
-	node1 := schedulableNode("node1")
-	node2 := schedulableNode("node2")
-	pods := []*corev1.Pod{
-		readyPod("pod1", node1.Name, owner),
-		readyPod("pod2", node1.Name, owner),
-		readyPod("pod3", node1.Name, owner),
-		readyPod("pod4", node2.Name, owner),
-	}
-	objects := []runtime.Object{rs, node1, node2}
-	for _, p := range pods {
-		objects = append(objects, p)
-	}
-	client := fake.NewSimpleClientset(objects...)
-	client.PrependReactor("delete", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
-		return true, nil, errors.New("delete failure")
-	})
-
-	err := rebalancePods(ctx, client, "default", .5)
-	if err != nil {
-		t.Fatalf("expected rebalance to continue despite errors, got %v", err)
-	}
-}
-
 func TestRebalancePods_LimitsMaxRebalancePerRun(t *testing.T) {
 	ctx := context.Background()
 	node1 := schedulableNode("node1")
@@ -694,34 +840,22 @@ func TestGetCandidatePods(t *testing.T) {
 	ctx := context.Background()
 	node1 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}}
 	node2 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node2"}}
-	rep := int32(2)
-	rs := &appsv1.ReplicaSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "rs", Namespace: "default", UID: "1"},
-		Spec:       appsv1.ReplicaSetSpec{Replicas: &rep},
-		Status:     appsv1.ReplicaSetStatus{Replicas: 2},
+	rs := rebalanceReplicaSet("rs", 2)
+	owner := rebalanceOwner("ReplicaSet", rs.Name, rs.UID)
+	goodPod := readyPod("good", "node1", owner)
+	notReady := readyPod("notready", "node1", owner)
+	notReady.Status.Phase = corev1.PodPending
+	hostPath := readyPod("host", "node2", owner)
+	hostPath.Spec.Volumes = []corev1.Volume{
+		{Name: "h", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/tmp"}}},
 	}
-	goodPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "good", Namespace: "default",
-			OwnerReferences: []metav1.OwnerReference{{UID: rs.UID, Kind: "ReplicaSet", Name: rs.Name}},
-		},
-		Spec:   corev1.PodSpec{NodeName: "node1"},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
-	}
-	notReady := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "notready", Namespace: "default", OwnerReferences: []metav1.OwnerReference{{UID: rs.UID, Kind: "ReplicaSet", Name: rs.Name}}},
-		Spec:       corev1.PodSpec{NodeName: "node1"},
-		Status:     corev1.PodStatus{Phase: corev1.PodPending},
-	}
-	hostPath := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "host", Namespace: "default", OwnerReferences: []metav1.OwnerReference{{UID: rs.UID, Kind: "ReplicaSet", Name: rs.Name}}},
-		Spec: corev1.PodSpec{
-			NodeName: "node2",
-			Volumes:  []corev1.Volume{{Name: "h", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/tmp"}}}},
-		},
-		Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
-	}
-	client := fake.NewSimpleClientset(node1, node2, rs, goodPod, notReady, hostPath)
+	badSelector := readyPod("bad-selector", "node1", owner)
+	badSelector.Labels["workload"] = "other"
+	badOwner := readyPod("bad-owner", "node1", owner)
+	badOwner.OwnerReferences[0].APIVersion = "other/v1"
+	duplicateOwner := readyPod("duplicate-owner", "node1", owner)
+	duplicateOwner.OwnerReferences = append(duplicateOwner.OwnerReferences, owner)
+	client := fake.NewSimpleClientset(node1, node2, rs, goodPod, notReady, hostPath, badSelector, badOwner, duplicateOwner)
 	nodes := []*corev1.Node{node1, node2}
 	rsList := []*appsv1.ReplicaSet{rs}
 	ret, err := getCandidatePods(ctx, client, "default", nodes, rsList)
@@ -762,132 +896,4 @@ func TestRebalancePods_ErrorCases(t *testing.T) {
 	})
 	err = rebalancePods(ctx, client, "default", .25)
 	assert.Error(t, err)
-}
-
-func TestRebalancePods_DeleteErrorContinues(t *testing.T) {
-	ctx := context.Background()
-	replicas := int32(2)
-
-	node1 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node1"}}
-	node2 := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node2"}}
-
-	rs1 := &appsv1.ReplicaSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "rs-one",
-			Namespace: "default",
-			UID:       types.UID("rs-one"),
-		},
-		Spec:   appsv1.ReplicaSetSpec{Replicas: &replicas},
-		Status: appsv1.ReplicaSetStatus{Replicas: 2},
-	}
-	rs2 := &appsv1.ReplicaSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "rs-two",
-			Namespace: "default",
-			UID:       types.UID("rs-two"),
-		},
-		Spec:   appsv1.ReplicaSetSpec{Replicas: &replicas},
-		Status: appsv1.ReplicaSetStatus{Replicas: 2},
-	}
-
-	pod1a := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pod1-a",
-			Namespace: "default",
-			OwnerReferences: []metav1.OwnerReference{{
-				Kind: "ReplicaSet",
-				Name: rs1.Name,
-				UID:  rs1.UID,
-			}},
-		},
-		Spec: corev1.PodSpec{NodeName: node1.Name},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodRunning,
-			Conditions: []corev1.PodCondition{{
-				Type:   corev1.PodReady,
-				Status: corev1.ConditionTrue,
-			}},
-		},
-	}
-	pod1b := pod1a.DeepCopy()
-	pod1b.Name = "pod1-b"
-
-	pod2a := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "pod2-a",
-			Namespace: "default",
-			OwnerReferences: []metav1.OwnerReference{{
-				Kind: "ReplicaSet",
-				Name: rs2.Name,
-				UID:  rs2.UID,
-			}},
-		},
-		Spec: corev1.PodSpec{NodeName: node1.Name},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodRunning,
-			Conditions: []corev1.PodCondition{{
-				Type:   corev1.PodReady,
-				Status: corev1.ConditionTrue,
-			}},
-		},
-	}
-	pod2b := pod2a.DeepCopy()
-	pod2b.Name = "pod2-b"
-
-	client := fake.NewSimpleClientset(node1, node2, rs1, rs2, pod1a, pod1b, pod2a, pod2b)
-
-	var deleteCalls int
-	var successfulDeletes int
-	client.PrependReactor("delete", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
-		deleteCalls++
-		if deleteCalls == 1 {
-			return true, nil, assert.AnError
-		}
-		successfulDeletes++
-		return true, nil, nil
-	})
-
-	err := rebalancePods(ctx, client, "default", .5)
-	assert.NoError(t, err)
-	assert.Equal(t, 2, deleteCalls)
-	assert.Equal(t, 1, successfulDeletes)
-}
-
-func TestRebalancePods_LimitReplicaSets(t *testing.T) {
-	ctx := context.Background()
-	nodes := []*corev1.Node{{ObjectMeta: metav1.ObjectMeta{Name: "n1"}}, {ObjectMeta: metav1.ObjectMeta{Name: "n2"}}}
-	objects := make([]runtime.Object, 0, len(nodes))
-	for _, n := range nodes {
-		objects = append(objects, n)
-	}
-	rep := int32(2)
-	for i := 0; i < 101; i++ {
-		rs := &appsv1.ReplicaSet{
-			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("rs-%d", i), Namespace: "default", UID: types.UID(fmt.Sprintf("uid-%d", i))},
-			Spec:       appsv1.ReplicaSetSpec{Replicas: &rep},
-			Status:     appsv1.ReplicaSetStatus{Replicas: 2},
-		}
-		objects = append(objects, rs)
-		for j := 0; j < 2; j++ {
-			pod := &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:            fmt.Sprintf("pod-%d-%d", i, j),
-					Namespace:       "default",
-					OwnerReferences: []metav1.OwnerReference{{UID: rs.UID, Kind: "ReplicaSet", Name: rs.Name}},
-				},
-				Spec:   corev1.PodSpec{NodeName: "n1"},
-				Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
-			}
-			objects = append(objects, pod)
-		}
-	}
-	client := fake.NewSimpleClientset(objects...)
-	var deletes int
-	client.PrependReactor("delete", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
-		deletes++
-		return true, nil, nil
-	})
-	err := rebalancePods(ctx, client, "default", .5)
-	assert.NoError(t, err)
-	assert.Equal(t, 100, deletes)
 }

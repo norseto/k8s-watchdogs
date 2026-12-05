@@ -32,6 +32,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -60,6 +61,18 @@ func IsPodReadyRunning(po corev1.Pod) bool {
 		}
 	}
 	return false
+}
+
+// IsPodReadyForEviction reports whether the Pod is a live, identified Ready and Running candidate.
+func IsPodReadyForEviction(pod *corev1.Pod) bool {
+	return pod.Namespace != "" && pod.Name != "" && pod.UID != "" && pod.ResourceVersion != "" &&
+		pod.DeletionTimestamp == nil && IsPodReadyRunning(*pod)
+}
+
+// SamePodSnapshot reports whether two snapshots identify the same version of a Pod.
+func SamePodSnapshot(first, second *corev1.Pod) bool {
+	return first.Namespace == second.Namespace && first.Name == second.Name &&
+		first.UID == second.UID && first.ResourceVersion == second.ResourceVersion
 }
 
 // GetPodRequestResources calculates the maximum CPU and memory resources
@@ -94,6 +107,32 @@ func GetPodRequestResources(podSpec corev1.PodSpec) corev1.ResourceList {
 func DeletePod(ctx context.Context, client kubernetes.Interface, pod corev1.Pod) error {
 	if err := client.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
 		return fmt.Errorf("failed to delete Pod %q: %w", pod.Name, err)
+	}
+	return nil
+}
+
+// EvictPod requests eviction with preconditions from the caller's verified Pod snapshot.
+func EvictPod(ctx context.Context, client kubernetes.Interface, pod corev1.Pod) error {
+	if pod.Namespace == "" || pod.Name == "" || pod.UID == "" || pod.ResourceVersion == "" {
+		return fmt.Errorf(
+			"cannot evict Pod %q: namespace, name, UID and resourceVersion are required",
+			pod.Namespace+"/"+pod.Name,
+		)
+	}
+
+	eviction := &policyv1.Eviction{
+		ObjectMeta: metav1.ObjectMeta{Namespace: pod.Namespace, Name: pod.Name},
+		DeleteOptions: &metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion},
+		},
+	}
+
+	// A later attempt must be based on a fresh verification, even if the server sends Retry-After.
+	err := client.CoreV1().RESTClient().Post().
+		Namespace(pod.Namespace).Resource("pods").Name(pod.Name).SubResource("eviction").
+		MaxRetries(0).Body(eviction).Do(ctx).Error()
+	if err != nil {
+		return fmt.Errorf("failed to evict Pod %q: %w", pod.Namespace+"/"+pod.Name, err)
 	}
 	return nil
 }
