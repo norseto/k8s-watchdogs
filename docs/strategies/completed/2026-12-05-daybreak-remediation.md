@@ -75,6 +75,25 @@ The [Pod operations plan](../../plans/completed/2026-12-05-daybreak-pod-operatio
 
 The repository's pre-commit checks apply to any implementation commit: `make vet`, `make test`, `make lint`, `make vulcheck`, and `make seccheck`.
 
+## Post-merge Daybreak rescan
+
+On 2026-12-06, Daybreak completed a full repository scan of `main` at [`7c607a3`](https://github.com/norseto/k8s-watchdogs/commit/7c607a333003fed725b78df1b7ec8c684d9cae91) (`v0.4.0-alpha.15`). The scan did not report P1 (prefix-only Pod selection), P2 (ReplicaSet ownership), or R1 (mutable release Actions) again. Daybreak records all three original findings as `fixed`.
+
+- Run ID `wfr_18158df388018dbccd9b0e1323be8f426c470ec5a69b3b25f1d1a03412dba302`
+- Output ID `wfo_ad41141b2ef62cca37ac1c568438d0073cc8401b8b645b97abc1f149cc173e49`
+
+The rescan reported five findings. The operator chose **Won't Fix** for all five, and each Daybreak record shows that disposition.
+
+| Rescan finding | Daybreak severity | Disposition |
+| --- | --- | --- |
+| [Git tag expansion in Make build targets](https://chatgpt.com/mcp-app/connector_openai_defense_factory/open_defense_factory#/findings/acf_fa2a5cffec5870ad864287c28518fa07) | High | Won't Fix |
+| [ReplicaSet starvation in `rebalance-pods`](https://chatgpt.com/mcp-app/connector_openai_defense_factory/open_defense_factory#/findings/acf_e71e6fecc0c64a3f8bdb194b7fa9d1b3) | Medium | Won't Fix |
+| [Fallback to the in-cluster identity after a default kubeconfig error](https://chatgpt.com/mcp-app/connector_openai_defense_factory/open_defense_factory#/findings/acf_4c77569196e03b62b6fca703a72e0d77) | Medium | Won't Fix |
+| [Mutable image tag in a deployment with cluster-wide permissions](https://chatgpt.com/mcp-app/connector_openai_defense_factory/open_defense_factory#/findings/acf_c5f23453e112427b2f2da6522aec08c2) | High | Won't Fix |
+| [Developer credentials exposed to an untrusted Dev Container revision](https://chatgpt.com/mcp-app/connector_openai_defense_factory/open_defense_factory#/findings/acf_c037ac149b6d7976427f0b11a9f910b4) | High | Won't Fix |
+
+The cluster deployment and Dev Container records revisit the areas covered by the earlier I1 and D1 decisions. The new `rebalance-pods` finding concerns which ReplicaSets receive a turn under the per-run limit. P2 addressed which Pods a ReplicaSet may evict.
+
 ## Authorization and closure
 
 Strategy approval quote: "実行を承認します。実装してください。" (2026-12-05T14:34:17Z)

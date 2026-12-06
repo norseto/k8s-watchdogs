@@ -45,6 +45,8 @@ With the built CLI against a disposable single-node cluster, delete-oldest evict
 
 The final implementation review ran `go test -p 1 -count=1 ./...` successfully against the combined working tree based on `ffe6af6`.
 
+The [post-merge Daybreak rescan](../../strategies/completed/2026-12-05-daybreak-remediation.md#post-merge-daybreak-rescan) did not report P1 or P2 again. Daybreak marks both as `fixed`. The operator accepted the separate ReplicaSet starvation finding as **Won't Fix**.
+
 ## Authorization and closure
 
 Implementation approval quote: "実行を承認します。実装してください。" (2026-12-05T14:34:17Z)

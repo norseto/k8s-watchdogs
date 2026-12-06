@@ -36,6 +36,8 @@ The operator confirmed that `CURRENT_VERSION` follows the current branch. In a f
 
 On an authorized release, the release operator can verify the platforms of the published index and compare its digest with the attestation. This implementation review exercised the configured digest handoff locally. It did not publish an image.
 
+The [post-merge Daybreak rescan](../../strategies/completed/2026-12-05-daybreak-remediation.md#post-merge-daybreak-rescan) did not report R1 again. Daybreak marks R1 as `fixed`. The operator accepted the separate finding about Git tag expansion in Make build targets as **Won't Fix**.
+
 ## Authorization and closure
 
 Implementation approval quote: "実行を承認します。実装してください。" (2026-12-05T14:34:17Z)
