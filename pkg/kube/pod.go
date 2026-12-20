@@ -28,6 +28,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/go-logr/logr"
 	"github.com/norseto/k8s-watchdogs/pkg/generics"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -101,7 +102,7 @@ func DeletePod(ctx context.Context, client kubernetes.Interface, pod corev1.Pod)
 // toleratesTaint checks if a given PodSpec tolerates a specific Taint.
 func toleratesTaint(podSpec *corev1.PodSpec, taint corev1.Taint) bool {
 	for _, toleration := range podSpec.Tolerations {
-		if toleration.ToleratesTaint(&taint) {
+		if toleration.ToleratesTaint(logr.Discard(), &taint, false) {
 			return true
 		}
 	}

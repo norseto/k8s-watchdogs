@@ -1,7 +1,7 @@
 #!/bin/sh
 # Set k8s api version
 
-K8SVERSION=1.31.3
+K8SVERSION=1.35.12
 LIBS="client-go api apimachinery"
 
 for lib in ${LIBS}

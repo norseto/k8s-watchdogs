@@ -46,7 +46,7 @@ $(LOCALBIN):
 
 ## Tool Binaries
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
-GO_TOOLCHAIN_VERSION := $(shell go env GOVERSION)
+GO_TOOLCHAIN_VERSION := $(shell awk '$$1 == "toolchain" { print $$2; exit }' go.mod)
 GOVULNCHECK = $(LOCALBIN)/govulncheck-$(GOVULNCHECK_VERSION)-$(GO_TOOLCHAIN_VERSION)
 GOSEC = $(LOCALBIN)/gosec-$(GOSEC_VERSION)-$(GO_TOOLCHAIN_VERSION)
 GOLANGCI_LINT = $(LOCALBIN)/golangci-lint-$(GOLANGCI_LINT_VERSION)-$(GO_TOOLCHAIN_VERSION)
@@ -64,25 +64,25 @@ $(CONTROLLER_GEN): $(LOCALBIN)
 	# Run in module root so toolchain from go.mod is honored.
 	GOBIN=$(LOCALBIN) go -C . install sigs.k8s.io/controller-tools/cmd/controller-gen@$(CONTROLLER_TOOLS_VERSION)
 
+# Pin both tool builds and the Go commands invoked by the checks.
+vulcheck seccheck lint lint-fix $(GOVULNCHECK) $(GOSEC) $(GOLANGCI_LINT): export GOTOOLCHAIN := $(GO_TOOLCHAIN_VERSION)
+
 .PHONY: govulncheck
 govulncheck: $(GOVULNCHECK) ## Download govulncheck locally if necessary.
-$(GOVULNCHECK): | $(LOCALBIN)
-	# Run in module root so toolchain from go.mod is honored.
-	GOBIN=$(LOCALBIN) go -C . install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
+$(GOVULNCHECK): go.mod | $(LOCALBIN)
+	GOBIN=$(LOCALBIN) go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
 	mv $(LOCALBIN)/govulncheck $@
 
 .PHONY: gosec
 gosec: $(GOSEC) ## Download gosec locally if necessary.
-$(GOSEC): | $(LOCALBIN)
-	# Run in module root so toolchain from go.mod is honored.
-	GOBIN=$(LOCALBIN) go -C . install github.com/securego/gosec/v2/cmd/gosec@$(GOSEC_VERSION)
+$(GOSEC): go.mod | $(LOCALBIN)
+	GOBIN=$(LOCALBIN) go install github.com/securego/gosec/v2/cmd/gosec@$(GOSEC_VERSION)
 	mv $(LOCALBIN)/gosec $@
 
 .PHONY: golangci-lint
 golangci-lint: $(GOLANGCI_LINT) ## Download golangci-lint locally if necessary.
-$(GOLANGCI_LINT): | $(LOCALBIN)
-	# Run in module root so toolchain from go.mod is honored.
-	GOBIN=$(LOCALBIN) go -C . install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+$(GOLANGCI_LINT): go.mod | $(LOCALBIN)
+	GOBIN=$(LOCALBIN) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 	mv $(LOCALBIN)/golangci-lint $@
 
 .PHONY: docker-buildx-setup
