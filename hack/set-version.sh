@@ -51,5 +51,14 @@ fi
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )
 BASE_DIR=${SCRIPT_DIR}/..
 
-sed -i.bak -e "s@newTag:[[:space:]]*v${CURRENT_VERSION}@newTag: v${NEW_VERSION}@g" ${BASE_DIR}/config/watchdogs/kustomization.yaml
-sed -i.bak -e "s@RELEASE_VERSION[[:space:]]*=[[:space:]]*\"${CURRENT_VERSION}\"@RELEASE_VERSION = \"${NEW_VERSION}\"@g" ${BASE_DIR}/version.go
+# sed -i renames a temporary file and fails on filesystems that do not
+# support rename (e.g. sshfs mounts), so write to a temporary file on the
+# local filesystem and copy it back instead.
+TMP_FILE=$(mktemp)
+trap 'rm -f "${TMP_FILE}"' EXIT
+
+cp ${BASE_DIR}/config/watchdogs/kustomization.yaml ${BASE_DIR}/config/watchdogs/kustomization.yaml.bak
+sed -e "s@newTag:[[:space:]]*v${CURRENT_VERSION}@newTag: v${NEW_VERSION}@g" ${BASE_DIR}/config/watchdogs/kustomization.yaml > ${TMP_FILE} && cat ${TMP_FILE} > ${BASE_DIR}/config/watchdogs/kustomization.yaml
+
+cp ${BASE_DIR}/version.go ${BASE_DIR}/version.go.bak
+sed -e "s@RELEASE_VERSION[[:space:]]*=[[:space:]]*\"${CURRENT_VERSION}\"@RELEASE_VERSION = \"${NEW_VERSION}\"@g" ${BASE_DIR}/version.go > ${TMP_FILE} && cat ${TMP_FILE} > ${BASE_DIR}/version.go
