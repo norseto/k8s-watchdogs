@@ -144,18 +144,6 @@ func (o *Options) GetConfigFilePath() (string, kubeconfigSource, error) {
 		return handleImplicitPathError(path, source, fmt.Errorf("path traversal detected"))
 	}
 
-	info, err := os.Stat(resolvedPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) && !source.explicit() {
-			return "", kubeconfigSourceNone, nil
-		}
-		return handleImplicitPathError(path, source, err)
-	}
-
-	if !info.Mode().IsRegular() {
-		return handleImplicitPathError(path, source, fmt.Errorf("kubeconfig path %q must be a regular file", resolvedPath))
-	}
-
 	if !o.isAllowedPath(resolvedPath) {
 		return handleImplicitPathError(
 			path,
@@ -166,6 +154,19 @@ func (o *Options) GetConfigFilePath() (string, kubeconfigSource, error) {
 
 	if o.isDeniedPath(resolvedPath) {
 		return handleImplicitPathError(path, source, fmt.Errorf("kubeconfig path %q is under a denied prefix", resolvedPath))
+	}
+
+	// #nosec G703 -- path passed allow/deny prefix checks above; os.Stat reads metadata only.
+	info, err := os.Stat(resolvedPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && !source.explicit() {
+			return "", kubeconfigSourceNone, nil
+		}
+		return handleImplicitPathError(path, source, err)
+	}
+
+	if !info.Mode().IsRegular() {
+		return handleImplicitPathError(path, source, fmt.Errorf("kubeconfig path %q must be a regular file", resolvedPath))
 	}
 
 	return resolvedPath, source, nil
