@@ -1,6 +1,10 @@
 version: "2"
 linters:
   default: none
+  settings:
+    goconst:
+      # Keep the pre-v2.14 behavior of not reporting occurrences in test files.
+      ignore-tests: true
   enable:
     - dupl
     - errcheck

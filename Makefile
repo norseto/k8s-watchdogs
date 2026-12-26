@@ -58,8 +58,8 @@ GOLANGCI_LINT = $(LOCALBIN)/golangci-lint-$(GOLANGCI_LINT_VERSION)-$(GO_TOOLCHAI
 ## Tool Versions
 CONTROLLER_TOOLS_VERSION ?= v0.16.5
 GOVULNCHECK_VERSION ?= v1.6.0
-GOSEC_VERSION ?= v2.22.5
-GOLANGCI_LINT_VERSION ?= v2.4.0
+GOSEC_VERSION ?= v2.31.0
+GOLANGCI_LINT_VERSION ?= v2.16.0
 
 .PHONY: controller-gen
 controller-gen: $(CONTROLLER_GEN) ## Download controller-gen locally if necessary. If wrong version is installed, it will be overwritten.
